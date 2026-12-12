@@ -26,9 +26,10 @@ const finding = (severity, line, category = "bug") => ({
   ...item, category, severity, start_line: line, content: `Finding ${line}`,
 });
 
-export async function publish({ manifest, comments, previous, carry, exitCode, runId = 1, noFilter = false, noop = false, history = [] }) {
+export async function publish({ manifest, comments, previous, carry, exitCode, runId = 1, noFilter = false, noop = false, history = [], verdicts = comments?.map(() => 'KEEP') }) {
   const temp = mkdtempSync(join(tmpdir(), "ocr-post-"));
   const inline = [];
+  const failures = [];
   let summary = previous;
   const save = async ({ body }) => {
     summary = { id: 1, body, user: { login: app + "[bot]", type: "Bot" }, html_url: "https://example.org/1" };
@@ -47,6 +48,7 @@ export async function publish({ manifest, comments, previous, carry, exitCode, r
   }};
   const env = {
     ...workflow.env, OCR_NO_FILTER: String(noFilter), RUNNER_TEMP: temp, REPO_NAME: "example", OCR_PR_NUMBER: "1",
+    OCR_VERDICTS: JSON.stringify(verdicts),
     APP_SLUG: app, HEAD_SHA: manifest.input.resolved_head, BASE_REF: "main",
     MERGE_BASE: base, CHECKPOINT_FINGERPRINT: "1234567890abcdef",
     OCR_EXIT_CODE: String(exitCode), CHECKPOINT_CARRY: carry || "",
@@ -57,8 +59,8 @@ export async function publish({ manifest, comments, previous, carry, exitCode, r
     writeFileSync(join(temp, "post-review-comments.js"), Buffer.from(bytes));
     if (!noop) writeFileSync(join(temp, "ocr-result.json"), JSON.stringify({ manifest, comments }));
     await post(github, { runId, eventName: "workflow_dispatch", payload: {} },
-      { info() {}, setOutput() {}, warning: console.warn }, { env }, require);
-    return { inline, summary };
+      { info() {}, setOutput() {}, setFailed: message => failures.push(message), warning: console.warn }, { env }, require);
+    return { inline, summary, failures };
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
@@ -220,4 +222,63 @@ test("a partial retry remembers grouped ranges only for the same head and review
   const other = await publish({ manifest: partial, exitCode: 1, comments: [fix],
     history: [{ ...saved, user: { login: "github-actions[bot]" } }], runId: 5 });
   expect(other.inline.map(c => c.line)).toEqual([13]);
+});
+
+test("rejected claims never reach inline threads or the summary and consume no slots", async () => {
+  const comments = [
+    finding("high", 1), finding("medium", 2, "test"), finding("low", 3), finding("medium", 4, "performance"),
+    ...[5, 6, 7, 8, 9].map(n => finding("medium", n)),
+  ];
+  const verdicts = comments.map((_, i) => i < 4 ? "DROP" : "KEEP");
+  const { inline, summary, failures } = await publish({ manifest: complete, comments, verdicts, exitCode: 0 });
+  expect(inline.map(c => c.line)).toEqual([5, 6, 7, 8, 9]);
+  for (const c of comments.slice(0, 4)) expect(summary.body).not.toContain(c.content);
+  expect(summary.body).toContain("4 findings rejected");
+  expect(summary.body).toContain("ocr-checkpoint:v1");
+  expect(failures).toEqual([]);
+});
+
+test("incomplete verification flags the review, preserves critical findings and keeps the old checkpoint", async () => {
+  const first = await publish({ manifest: complete, exitCode: 0, comments: [] });
+  const carry = first.summary.body.match(/<!-- ocr-checkpoint:v1 [^>]+-->/)[0];
+  const comments = [finding("medium", 12), finding("critical", 24)];
+  const result = await publish({
+    previous: first.summary, carry, comments, runId: 2, exitCode: 0,
+    manifest: { ...complete, input: partial.input }, verdicts: [null, "DROP"],
+  });
+  expect(result.inline.map(c => c.line)).toEqual([24]);
+  expect(result.summary.body).not.toContain("Finding 12");
+  expect(result.summary.body).toContain("Verification incomplete");
+  expect(result.summary.body).toContain(carry);
+  expect(result.failures).toHaveLength(1);
+});
+
+test("noFilter bypasses verification", async () => {
+  const { inline, failures } = await publish({ manifest: complete, comments: [finding("medium", 12)],
+    verdicts: ["DROP"], noFilter: true, exitCode: 0 });
+  expect(inline.map(c => c.line)).toEqual([12]);
+  expect(failures).toEqual([]);
+});
+
+test("an entirely rejected report advances its checkpoint without publishing the claim", async () => {
+  const { summary, inline, failures } = await publish({
+    manifest: complete, comments: [finding("medium", 100)], verdicts: ["DROP"], exitCode: 0,
+  });
+  expect(inline).toEqual([]);
+  expect(failures).toEqual([]);
+  expect(summary.body).not.toContain("Finding 100");
+  expect(summary.body).toContain("1 finding rejected");
+  expect(summary.body).toContain("ocr-checkpoint:v1");
+});
+
+test("a missing verdict report withholds noncritical findings and does not report a clean result", async () => {
+  const { summary, inline, failures } = await publish({
+    manifest: complete, comments: [finding("medium", 28)], verdicts: [], exitCode: 0,
+  });
+  expect(inline).toEqual([]);
+  expect(failures).toHaveLength(1);
+  expect(summary.body).not.toContain("Finding 28");
+  expect(summary.body).toContain("Verification incomplete");
+  expect(summary.body).not.toContain("ocr-checkpoint:");
+  expect(summary.body).not.toContain("Looks good");
 });
