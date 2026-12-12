@@ -42,8 +42,10 @@ head repository again before checking out any code.
 
 ## Posting
 
-The workflow posts with OCR's own `post-review-comments.js` and sets two of its
-options:
+The workflow posts with OCR's own `post-review-comments.js`. The summary
+shows coverage, including files missed by a partial or failed review. Expand
+**Review info** for individual paths. The dispatch job still fails on
+provider errors, even when it publishes useful findings.
 
 - `incremental`: a single-line finding is skipped when an earlier single-line
   comment sits on the same line. A multi-line finding is skipped when its
@@ -58,6 +60,9 @@ options:
   rewritten code can repeat. Earlier comments count when they come from the
   App's login or from `github-actions[bot]`, so review comments from another
   Actions workflow on the same lines suppress findings too.
+- `routeSeverityBelow: 'low'`: the threshold is inclusive. Low-severity
+  findings go to the summary. Medium and higher findings remain eligible
+  for inline comments, including findings about tests.
 - `routeCategories: 'performance'`: performance findings go to the summary
   comment instead of inline threads. In a measured sample of 30 KubeCove pull
   requests, none of 10 inline performance findings led to a change, and none
@@ -81,7 +86,7 @@ the whole pull request instead when any of these hold:
 - The checkpoint is not an ancestor of the new head, after a rebase or a
   force-push.
 - The fingerprint changed: any `settings.json` value, `OCR_VERSION`,
-  `OCR_EXTRA_HEADERS`, `OCR_ROUTE_CATEGORIES` or the repository's
+  `OCR_EXTRA_HEADERS`, `OCR_ROUTE_CATEGORIES`, `OCR_ROUTE_SEVERITY_BELOW` or the repository's
   `.opencodereview/rule.json`.
 - The range could not be resolved, for example because the comments could
   not be listed or git failed.
@@ -109,11 +114,16 @@ to the next review without a release. The settings page at
 https://ocr.timpan.dev/settings edits it and commits to `main`; editing it by
 hand works the same way.
 
-| Key | Meaning | Default |
+The workflow caps concurrent OCR subtasks at two per review to reduce
+bursts across jobs sharing the plan. This can increase wall time on large
+diffs. Check the session's provider errors and the 60-minute job limit
+when tuning `OCR_CONCURRENCY`.
+
+| Key | Meaning | Current setting |
 | --- | --- | --- |
-| `model` | ChatGPT model for the `chatgpt` provider. | `gpt-6.1-sol` |
-| `effort` | `ocr review --effort`: `low`, `medium` or `high`, the number of review rounds per file group (1, 2 or 3). A round after the first runs only when the previous one found something. `""` uses OCR's default, `medium`. | `""` |
-| `reasoning` | The model's reasoning effort: `low`, `medium` or `high`, sent as `reasoning.effort` through `providers.chatgpt.extra_body`. `""` sends nothing, so the model uses its own default. | `""` |
+| `model` | ChatGPT model for the `chatgpt` provider. | `gpt-6.3-astra` |
+| `effort` | `ocr review --effort` sets the number of review rounds per file group. Low, medium and high allow 1, 2 or 3 rounds. A round after the first runs only when the previous one found something. `""` uses OCR's default, `medium`. | `low` |
+| `reasoning` | The model's reasoning effort, sent as `reasoning.effort` through `providers.chatgpt.extra_body`. Choose `low`, `medium` or `high`. `""` leaves the choice to the model. | `low` |
 | `noFilter` | `--no-filter`: keep every comment, skip OCR's LLM post-filtering. | `false` |
 | `exclude` | `--exclude`: gitignore-style patterns to skip, merged with each repository's `rule.json` excludes. | `[]` |
 | `include` | Gitignore-style patterns to review even when OCR would skip them for their extension or a built-in path such as a nested `**/vendor/**`, for example `**/*.md`. Provider directories at the repository root, such as `vendor/`, `node_modules/` and `target/`, stay excluded. Written as `include` in `~/.opencodereview/rule.json` on the runner. Same pattern rules as `exclude`. `exclude` still wins over `include`. | `[]` |
@@ -134,6 +144,13 @@ completely when it sets a non-empty `include` or `exclude`, even when it sets
 only `exclude` or different `include` patterns. Such a repository must repeat
 the shared `include` patterns in its own file to keep them. A repository file
 with neither list, such as `{}`, leaves the global layer in effect.
+
+## Testing
+
+Run `bun test tests` to exercise the posting step against an in-memory pull
+request. The tests download the same poster as the workflow and check its
+SHA-256 before loading it. Set `OCR_TEST_POSTER` to a local copy to run
+offline. The same checksum applies.
 
 ## Releases
 

@@ -36,10 +36,12 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  OCR_VERSION: v1.13.12
-  OCR_SHA256: 673ed6bfd905bf68383269e78945b9d873a5c8c0931fce6e86374ca58df0b8b1
+  OCR_VERSION: v1.14.12
+  OCR_SHA256: 233f436d90f22e5e38e01a5dc62f61516f34285a887de696253ebdff3475731f
   # scripts/github-actions/post-review-comments.js at OCR_VERSION.
-  OCR_POSTER_SHA256: 073f917f2ae9b4c13aef840043957fa087efb45e75d551a277506833dabcf294
+  OCR_POSTER_SHA256: 6503edb26d6d9369ecae01598881fd86e60167e79243a88cb71995aa558f7455
+  # Concurrent reviews share a single ChatGPT plan. Limit bursts within each job.
+  OCR_CONCURRENCY: '2'
   # OCR sets prompt_cache_key per conversation, but the ChatGPT backend missed
   # the cache on most follow-up calls until each request also carried the
   # conversation key as a session_id header, as Codex sends. OCR expands
@@ -48,6 +50,8 @@ env:
   # Performance findings without a measurement went unfixed, so they go to the
   # summary instead of inline threads.
   OCR_ROUTE_CATEGORIES: performance
+  # The poster includes the threshold itself. Keep medium and higher inline.
+  OCR_ROUTE_SEVERITY_BELOW: low
 
 jobs:
   review:
@@ -303,6 +307,7 @@ jobs:
                 process.env.OCR_VERSION,
                 process.env.OCR_EXTRA_HEADERS,
                 process.env.OCR_ROUTE_CATEGORIES,
+                process.env.OCR_ROUTE_SEVERITY_BELOW,
                 ruleDigest,
               ])).digest('hex').slice(0, 16);
               const common = {
@@ -353,7 +358,8 @@ jobs:
           # OCR reviews merge-base(from, to)..to, so the base sha reviews the
           # whole pull request and a checkpoint, an ancestor of the head,
           # reviews only the commits after it.
-          ocr review --from "${RANGE_FROM:-$BASE_SHA}" --to "$HEAD_SHA" --audience agent --format json "${extra[@]}" \
+          ocr review --from "${RANGE_FROM:-$BASE_SHA}" --to "$HEAD_SHA" --audience agent --format json \
+            --concurrency "$OCR_CONCURRENCY" "${extra[@]}" \
             >"$RUNNER_TEMP/ocr-result.json" 2>"$RUNNER_TEMP/ocr-stderr.log"
           code=$?
           set -e
@@ -380,10 +386,8 @@ jobs:
           script: |
             const fs = require('fs');
             const temp = process.env.RUNNER_TEMP;
-            // Since OCR v1.13.12, a review where some files failed on timeouts or
-            // provider errors exits non-zero. Post what such a partial review
-            // found; the next step still fails the job. Any other non-zero exit
-            // posts nothing, as before.
+            // Publish incomplete coverage, even when every file failed.
+            // Never send raw stderr or a missing report to the PR.
             if (process.env.OCR_EXIT_CODE !== '0') {
               let state;
               try {
@@ -391,7 +395,7 @@ jobs:
               } catch {
                 state = undefined;
               }
-              if (state !== 'partial') {
+              if (state !== 'partial' && state !== 'failed') {
                 core.info(`Not posting: ocr review exited ${process.env.OCR_EXIT_CODE} with terminal_state ${state ?? 'unknown'}.`);
                 return;
               }
@@ -429,6 +433,9 @@ jobs:
               // on both: a rule left on the summary's last finding would stay on it.
               const [own, carried = ''] = body.replace(/\r\n/g, '\n').split(SEP + EARLIER);
               const ownBlocks = own
+                // v1.14 appends the current run's coverage after the findings.
+                // Never attach that table to the last carried finding.
+                .split('\n\n<details>\n<summary>Review info</summary>')[0]
                 .replace(/\n\n<!-- ocr-checkpoint:v1 [A-Za-z0-9+/]+={0,2} -->/g, '')
                 .replace(/\n\n_Reviewed `[0-9a-f]+\.\.[0-9a-f]+` only; earlier commits in this PR were reviewed in a previous run\._/g, '')
                 .split(BLOCK)
@@ -480,12 +487,14 @@ jobs:
               prNumber,
               resultPath: `${temp}/ocr-result.json`,
               stderrPath: `${temp}/ocr-stderr.log`,
+              reviewExitCode: Number(process.env.OCR_EXIT_CODE),
               // One summary comment, rewritten each run. It carries the checkpoint.
               stickySummary: true,
               // Skip findings on lines an earlier OCR comment on this PR already
               // covers, resolved or not, so a later push does not raise them again.
               incremental: true,
               routeCategories: process.env.OCR_ROUTE_CATEGORIES,
+              routeSeverityBelow: process.env.OCR_ROUTE_SEVERITY_BELOW,
               // The poster records a checkpoint only after a complete review
               // with every finding posted, and otherwise keeps the old one.
               checkpointEnabled: true,
