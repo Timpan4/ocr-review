@@ -1,5 +1,5 @@
 {
-  "model": "gpt-6.2-sol",
+  "model": "gpt-6.3-astra",
   "effort": "low",
   "reasoning": "low",
   "noFilter": false,

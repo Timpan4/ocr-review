@@ -98,3 +98,15 @@ test("incomplete coverage cannot look clean or create the first checkpoint", asy
   expect(summary.body).not.toContain("ocr-checkpoint:");
   expect(summary.body).not.toContain("Looks good");
 });
+
+test("a provider outage reports zero coverage without advancing the checkpoint", async () => {
+  const failed = {
+    ...partial, terminal_state: "failed",
+    coverage: { ...partial.coverage, selected: partial.coverage.failed, completed: [] },
+  };
+  const { summary, inline } = await publish({ manifest: failed, comments: [], exitCode: 1 });
+  expect(summary?.body).toContain("Failed review: 0 of 1 selected files covered");
+  expect(summary.body).toContain("Not reviewed: 1 file (provider)");
+  expect(summary.body).not.toContain("ocr-checkpoint:");
+  expect(inline).toHaveLength(0);
+});

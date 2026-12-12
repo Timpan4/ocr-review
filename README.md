@@ -43,7 +43,7 @@ head repository again before checking out any code.
 ## Posting
 
 The workflow posts with OCR's own `post-review-comments.js`. The summary
-shows coverage, including files missed by a partial review. Expand
+shows coverage, including files missed by a partial or failed review. Expand
 **Review info** for individual paths. The dispatch job still fails on
 provider errors, even when it publishes useful findings.
 
@@ -121,7 +121,7 @@ when tuning `OCR_CONCURRENCY`.
 
 | Key | Meaning | Current setting |
 | --- | --- | --- |
-| `model` | ChatGPT model for the `chatgpt` provider. | `gpt-6.2-sol` |
+| `model` | ChatGPT model for the `chatgpt` provider. | `gpt-6.3-astra` |
 | `effort` | `ocr review --effort` sets the number of review rounds per file group. Low, medium and high allow 1, 2 or 3 rounds. A round after the first runs only when the previous one found something. `""` uses OCR's default, `medium`. | `low` |
 | `reasoning` | The model's reasoning effort, sent as `reasoning.effort` through `providers.chatgpt.extra_body`. Choose `low`, `medium` or `high`. `""` leaves the choice to the model. | `low` |
 | `noFilter` | `--no-filter`: keep every comment, skip OCR's LLM post-filtering. | `false` |

@@ -386,8 +386,8 @@ jobs:
           script: |
             const fs = require('fs');
             const temp = process.env.RUNNER_TEMP;
-            // Publish partial coverage and findings. Keep the job red and
-            // never advance a checkpoint for a failed command.
+            // Publish incomplete coverage, even when every file failed.
+            // Never send raw stderr or a missing report to the PR.
             if (process.env.OCR_EXIT_CODE !== '0') {
               let state;
               try {
@@ -395,7 +395,7 @@ jobs:
               } catch {
                 state = undefined;
               }
-              if (state !== 'partial') {
+              if (state !== 'partial' && state !== 'failed') {
                 core.info(`Not posting: ocr review exited ${process.env.OCR_EXIT_CODE} with terminal_state ${state ?? 'unknown'}.`);
                 return;
               }
