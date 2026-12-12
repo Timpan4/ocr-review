@@ -26,7 +26,7 @@ const finding = (severity, line, category = "bug") => ({
   ...item, category, severity, start_line: line, content: `Finding ${line}`,
 });
 
-export async function publish({ manifest, comments, previous, carry, exitCode, runId = 1, noFilter = false, noop = false }) {
+export async function publish({ manifest, comments, previous, carry, exitCode, runId = 1, noFilter = false, noop = false, history = [] }) {
   const temp = mkdtempSync(join(tmpdir(), "ocr-post-"));
   const inline = [];
   let summary = previous;
@@ -38,7 +38,7 @@ export async function publish({ manifest, comments, previous, carry, exitCode, r
   const github = { rest: {
     issues: { listComments: async () => ({ data: summary ? [summary] : [] }), createComment: save, updateComment: save },
     pulls: {
-      listReviewComments: empty, listReviews: empty, listFiles: empty,
+      listReviewComments: async () => ({ data: history }), listReviews: empty, listFiles: empty,
       createReview: async params => {
         inline.push(...params.comments);
         return { data: { id: 2 }, headers: {} };
@@ -139,4 +139,85 @@ test("a partial run with only suggestions still reports coverage and respects no
   const unfiltered = await publish({ ...input, noFilter: true });
   expect(unfiltered.summary.body).toContain("Finding 1");
   expect(unfiltered.summary.body).not.toContain("low-priority suggestion");
+});
+
+test("fills five slots after history and overlap, then summarizes overflow with its location", async () => {
+  const { inline, summary } = await publish({
+    manifest: complete, exitCode: 0,
+    history: [{ ...item, line: 2, side: "RIGHT", user: { login: app + "[bot]" } }],
+    comments: [
+      finding("medium", 1, "test"), finding("high", 2), finding("medium", 3),
+      finding("medium", 4), finding("medium", 5), finding("high", 6),
+      finding("critical", 7), finding("medium", 6), finding("medium", 8, "performance"),
+      { ...finding("medium", 9, "test"), end_line: 12 },
+    ],
+  });
+  expect(inline.map(c => c.line)).toEqual([3, 4, 5, 6, 7]);
+  expect(summary.body).toContain("Finding 1");
+  expect(summary.body).toContain("Finding 8");
+  expect(summary.body).toContain("Finding 9");
+  expect(summary.body).toContain("(L9-L12)");
+  expect(summary.body).not.toContain("Finding 2");
+  expect(summary.body).toContain("ocr-checkpoint:v1");
+  const carry = summary.body.match(/<!-- ocr-checkpoint:v1 [^>]+-->/)[0];
+  const next = await publish({ manifest: partial, exitCode: 1, previous: summary, carry, comments: [], runId: 2 });
+  expect(next.summary.body).toContain("Finding 9");
+  expect(next.summary.body).toContain(carry);
+});
+
+test("critical findings bypass the cap and category routing, even on partial runs", async () => {
+  const comments = Array.from({ length: 6 }, (_, i) => finding("critical", i + 1, i ? "bug" : "performance"));
+  const { inline, summary } = await publish({
+    manifest: partial, comments: [finding("high", 7), ...comments], exitCode: 1,
+  });
+  expect(inline.map(c => c.line)).toEqual([1, 2, 3, 4, 5, 6]);
+  expect(summary.body).toContain("Finding 7");
+  expect(summary.body).not.toContain("ocr-checkpoint:");
+});
+
+test("combines repeated reports of the same fix without merging independent implementations", async () => {
+  const issue = { ...finding("medium", 13), content: "The draft is lost on navigation.", existing_code: "discard()", suggestion_code: "guard()" };
+  const { inline } = await publish({ manifest: complete, exitCode: 0, comments: [
+    issue,
+    { ...issue, start_line: 20, severity: "high", content: "Discarding during navigation loses unsaved edits." },
+    { ...issue, start_line: 31, path: "other.ts" },
+    { ...issue, start_line: 45, content: "Another cause.", suggestion_code: "waitForSave()" },
+  ] });
+  expect(inline.map(c => c.line)).toEqual([20, 45, 31]);
+  expect(inline[0].body).toContain("L13");
+  expect(inline[0].body).toContain("bug · high");
+});
+
+test("groups identical prose and preserves separate fixes when no code suggestion is supplied", async () => {
+  const first = { ...finding("medium", 11), content: "Navigation drops the current draft." };
+  const { inline, summary } = await publish({ manifest: complete, exitCode: 0, comments: [
+    first, { ...first, start_line: 20, end_line: 21 }, { ...first, start_line: 40, content: "Undo drops the current draft." },
+  ] });
+  expect(inline.map(c => c.line)).toEqual([11, 40]);
+  expect(inline[0].body).toContain("L20-L21");
+  expect(summary.body).toContain("2 findings.");
+});
+
+test("a partial retry remembers grouped ranges only for the same head and reviewer", async () => {
+  const fix = { ...finding("medium", 13), existing_code: "discard()", suggestion_code: "guard()" };
+  const range = { ...fix, start_line: 25, end_line: 28 };
+  const anchor = { ...fix, start_line: 20, severity: "high", content: "Navigation loses edits." };
+  const comments = [fix, anchor, range];
+  const first = await publish({ manifest: partial, exitCode: 1, comments });
+  expect(first.inline.map(c => c.line)).toEqual([20]);
+  const saved = { ...first.inline[0], user: { login: app + "[bot]" } };
+  const retry = await publish({ manifest: partial, exitCode: 1, comments, history: [saved], runId: 2 });
+  expect(retry.inline).toEqual([]);
+  expect(retry.summary.body).not.toContain("ocr-checkpoint:");
+  const remaining = await publish({
+    manifest: { ...complete, input: partial.input }, exitCode: 0,
+    comments: [range, finding("medium", 42)], history: [saved], runId: 3,
+  });
+  expect(remaining.inline.map(c => c.line)).toEqual([42]);
+  expect(remaining.summary.body).toContain("ocr-checkpoint:");
+  const changed = await publish({ manifest: complete, exitCode: 0, comments: [fix], history: [saved], runId: 4 });
+  expect(changed.inline.map(c => c.line)).toEqual([13]);
+  const other = await publish({ manifest: partial, exitCode: 1, comments: [fix],
+    history: [{ ...saved, user: { login: "github-actions[bot]" } }], runId: 5 });
+  expect(other.inline.map(c => c.line)).toEqual([13]);
 });

@@ -42,24 +42,27 @@ env:
   OCR_POSTER_SHA256: 6503edb26d6d9369ecae01598881fd86e60167e79243a88cb71995aa558f7455
   # Concurrent reviews share a single ChatGPT plan. Limit bursts within each job.
   OCR_CONCURRENCY: '2'
+  OCR_INLINE_LIMIT: '5'
   OCR_REVIEW_FOCUS: >-
-    Prioritize concrete defects introduced by this change. Check callers, tests and intentional behavior.
-    Verify the trigger is reachable through a real caller and allowed inputs.
-    Explain the consequence and minimal fix. Keep functional and accessibility regressions,
-    including separate implementations that need independent fixes. Report failing tests,
-    false passes or flakiness with a specific failure path. Skip requests for extra coverage alone,
-    style preferences, optional refactors, speculative edge cases and unmeasured optimizations.
-    Avoid repeating the same fix. Return no findings when nothing actionable remains.
+    Report one finding per independent fix introduced by this change.
+    Trace a real caller through its guards and allowed inputs.
+    State the reachable trigger and concrete wrong result, then give a minimal fix.
+    Omit a claim if you cannot show that path or if the behavior is intentional.
+    For a changed contract, check existing callers and test assertions even outside the diff.
+    Report a test issue only with a failing assertion, a concrete wrong result that would pass, or the event order causing flakiness.
+    Skip hypothetical coverage gaps, style, optional refactors and unmeasured optimizations.
+    Combine symptoms sharing a root cause at the best changed line.
+    Keep separate fixes for independent implementations, including accessibility regressions.
+    Return no findings when nothing actionable remains.
   OCR_SESSION_ONLY_LOW: style,maintainability,documentation,performance,test
   # OCR sets prompt_cache_key per conversation, but the ChatGPT backend missed
   # the cache on most follow-up calls until each request also carried the
   # conversation key as a session_id header, as Codex sends. OCR expands
   # {ocr_session_key} itself.
   OCR_EXTRA_HEADERS: 'session_id={ocr_session_key}'
-  # Performance findings without a measurement went unfixed, so they go to the
-  # summary instead of inline threads.
+  # Critical findings bypass this summary route.
   OCR_ROUTE_CATEGORIES: performance
-  # The poster includes the threshold itself. Keep medium and higher inline.
+  # The threshold is inclusive. Medium and higher are eligible for inline review.
   OCR_ROUTE_SEVERITY_BELOW: low
 
 jobs:
@@ -317,6 +320,7 @@ jobs:
                 process.env.OCR_VERSION,
                 process.env.OCR_EXTRA_HEADERS,
                 process.env.OCR_REVIEW_FOCUS,
+                process.env.OCR_INLINE_LIMIT,
                 process.env.OCR_SESSION_ONLY_LOW,
                 process.env.OCR_ROUTE_CATEGORIES,
                 process.env.OCR_ROUTE_SEVERITY_BELOW,
@@ -430,7 +434,101 @@ jobs:
                 core.info(`Kept ${hidden} low-priority suggestions in the OCR session.`);
               }
             }
-            const { runPostReviewComments, findExistingSummaryComment } = require(`${temp}/post-review-comments.js`);
+            // The pinned poster routes by category before it reads history.
+            // Expand grouped ranges before overlap removal and select the
+            // remaining threads afterward, so retries, pagination and checkpoints still
+            // see exactly the comments that will be sent. Only fixed source
+            // strings enter this copy, never review text or repository data.
+            let source = fs.readFileSync(`${temp}/post-review-comments.js`, 'utf8');
+            const replaceOnce = (anchor, replacement) => {
+              if (!source.includes(anchor) || source.indexOf(anchor) !== source.lastIndexOf(anchor)) {
+                throw new Error('Review the OCR poster integration for ' + process.env.OCR_VERSION);
+              }
+              source = source.replace(anchor, () => replacement);
+            };
+            replaceOnce('  routeSeverityBelow = "",', '  expandHistory, selectInline, routeSeverityBelow = "",');
+            replaceOnce('const route = routeComment(comment, policy);',
+              'const route = String(comment.severity).trim().toLowerCase() === "critical" ? { routed: false } : routeComment(comment, policy);');
+            replaceOnce('const hist = existing.filter((c) => isBotComment(c, botLogin));',
+              'const hist = expandHistory(existing.filter((c) => isBotComment(c, botLogin)));');
+            replaceOnce('  // ---- Summary anchor (before the review) ----',
+              '  toSend = selectInline(toSend, commentsRouted, stats);');
+            const poster = `${temp}/ocr-poster.cjs`;
+            fs.writeFileSync(poster, source);
+            const { runPostReviewComments, findExistingSummaryComment, SEVERITY_RANK } = require(poster);
+            const limit = Number(process.env.OCR_INLINE_LIMIT);
+            if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Invalid OCR_INLINE_LIMIT');
+
+            // GitHub tracks only the anchor through edits. The extra ranges
+            // are valid for exactly one commit. Expand them after pagination,
+            // keeping the poster's normal path, side and overlap checks.
+            function expandHistory(history) {
+              const expanded = [...history];
+              for (const prior of history) {
+                if (prior.user?.login !== login || !prior.line || prior.in_reply_to_id) continue;
+                const marker = /^<!-- ocr-\d+-\d+-[a-f0-9]+ -->\r?\n<!-- ocr-group:v1 ([a-f0-9]{40}) ([L0-9,-]+) -->/.exec(prior.body);
+                if (!marker || marker[1] !== process.env.HEAD_SHA) continue;
+                for (const range of marker[2].split(',')) {
+                  const match = /^L([1-9]\d*)(?:-L([1-9]\d*))?$/.exec(range);
+                  if (!match) continue;
+                  expanded.push({
+                    path: prior.path, side: prior.side,
+                    start_line: Number(match[1]), line: Number(match[2] ?? match[1]),
+                  });
+                }
+              }
+              return expanded;
+            }
+
+            function selectInline(items, routed, stats) {
+              // Severity first, then concrete bugs before test advice at a tie.
+              const severity = c => String(c.severity).trim().toLowerCase();
+              const rank = c => (SEVERITY_RANK.get(severity(c)) ?? 0) * 2 + Number(c.category === 'bug');
+              items.sort((a, b) => rank(b.comment) - rank(a.comment));
+              const groups = new Map();
+              for (const item of items) {
+                const c = item.comment;
+                // Require the same file and exact edit, or identical prose if
+                // no edit was supplied. Similar prose alone can hide a distinct bug.
+                const edit = c.existing_code && c.suggestion_code && c.existing_code !== c.suggestion_code;
+                const identity = edit ? [c.existing_code, c.suggestion_code] : [c.content?.trim()];
+                const key = identity[0] ? JSON.stringify([c.path, c.category, ...identity]) : item.id;
+                const group = groups.get(key);
+                if (!group) {
+                  groups.set(key, { item, also: [] });
+                  continue;
+                }
+                const { start_line, line } = item.reviewComment;
+                group.also.push(start_line ? `L${start_line}-L${line}` : `L${line}`);
+                stats.total--;
+              }
+              const selected = [];
+              for (const { item, also } of groups.values()) {
+                const { comment, reviewComment } = item;
+                if (also.length) {
+                  const note = `\n\nSame fix at ${also.join(', ')}.`;
+                  comment.content += note;
+                  reviewComment.body += note;
+                }
+                if (selected.length < limit || severity(comment) === 'critical') {
+                  if (also.length) {
+                    const marker = `<!-- ocr-group:v1 ${process.env.HEAD_SHA} ${also.join(',')} -->`;
+                    reviewComment.body = reviewComment.body.replace('\n', `\n${marker}\n`);
+                  }
+                  selected.push(item);
+                } else {
+                  // The summary formatter needs both ends even for a single line.
+                  routed.push({
+                    comment: {
+                      ...comment,
+                      start_line: reviewComment.start_line ?? reviewComment.line,
+                      end_line: reviewComment.line,
+                    },
+                  });
+                }
+              }
+              return selected;
+            }
             const prNumber = Number(process.env.OCR_PR_NUMBER);
             // The poster reads the target from context.repo and context.issue,
             // which are getters on the Actions context and point at the calling
@@ -516,6 +614,8 @@ jobs:
 
             await runPostReviewComments({
               github: reviewer,
+              expandHistory,
+              selectInline,
               context: reviewContext,
               core,
               fs,

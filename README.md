@@ -43,11 +43,12 @@ head repository again before checking out any code.
 ## Review focus
 
 The workflow sends `OCR_REVIEW_FOCUS` to OCR as `--background` on every
-review. It asks for a realistic trigger, consequence and fix. Failing
-tests, false passes and accessibility regressions are in scope. Omit
-speculative edge cases, requests for more coverage alone, style preferences,
-optional refactors and unmeasured optimizations. File selection stays the
-same, including tests.
+review. Ask for one finding per independent fix. Trace the trigger through
+real callers and guards. For changed contracts, check assertions outside
+the diff too. Report a failing assertion, a specific wrong result that
+passes, or the event order that makes a test flaky. Skip speculative
+edge cases and requests for more coverage alone. File selection stays
+the same, including tests.
 
 ## Posting
 
@@ -56,6 +57,16 @@ shows coverage, including files missed by a partial or failed review. Expand
 **Review info** for individual paths. The dispatch job still fails on
 provider errors, even when it publishes useful findings.
 
+- `OCR_INLINE_LIMIT` allows five new threads per run after overlap removal.
+  Critical findings come first and can exceed the limit. Within a severity
+  level, bugs come first. The summary keeps the other findings with paths
+  and line ranges, including on partial reviews.
+- In the same file and category, identical suggested edits share a thread.
+  Without a suggested edit, the text must match. The highest severity wins
+  and the comment lists the other affected lines. Independent implementations
+  in different files keep separate findings. On a retry of the same head,
+  the poster reads the extra ranges from the App's original thread and
+  skips them too. On a new head, only GitHub's tracked anchor counts.
 - `incremental`: a single-line finding is skipped when an earlier single-line
   comment sits on the same line. A multi-line finding is skipped when its
   intersection over union with an earlier multi-line comment's range is
@@ -77,7 +88,7 @@ provider errors, even when it publishes useful findings.
 - `routeSeverityBelow: 'low'`: the threshold is inclusive. Remaining
   low-severity findings go to the summary. Medium and higher findings remain eligible
   for inline comments, including findings about tests.
-- `routeCategories: 'performance'`: performance findings go to the summary
+- `routeCategories: 'performance'`: noncritical performance findings go to the summary
   comment instead of inline threads. In a measured sample of 30 KubeCove pull
   requests, none of 10 inline performance findings led to a change, and none
   came with a measurement.
@@ -100,7 +111,7 @@ the whole pull request instead when any of these hold:
 - The checkpoint is not an ancestor of the new head, after a rebase or a
   force-push.
 - The fingerprint changed: any `settings.json` value, `OCR_VERSION`,
-  `OCR_EXTRA_HEADERS`, `OCR_REVIEW_FOCUS`, `OCR_SESSION_ONLY_LOW`,
+  `OCR_EXTRA_HEADERS`, `OCR_REVIEW_FOCUS`, `OCR_INLINE_LIMIT`, `OCR_SESSION_ONLY_LOW`,
   `OCR_ROUTE_CATEGORIES`, `OCR_ROUTE_SEVERITY_BELOW` or the repository's
   `.opencodereview/rule.json`.
 - The range could not be resolved, for example because the comments could
@@ -166,6 +177,12 @@ Run `bun test tests` to exercise the posting step against an in-memory pull
 request. The tests download the same poster as the workflow and check its
 SHA-256 before loading it. Set `OCR_TEST_POSTER` to a local copy to run
 offline. The same checksum applies.
+
+The pinned poster has no public hook between overlap removal and summary
+creation. The posting step adapts a temporary copy of the verified script
+at fixed locations. Only workflow code enters those replacements. The
+original stays intact for checkpoint lookup. On upgrades, the tests must
+exercise the new poster because changed or ambiguous anchors fail the job.
 
 ## Releases
 
