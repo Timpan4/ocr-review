@@ -64,7 +64,9 @@ provider errors, even when it publishes useful findings.
 - In the same file and category, identical suggested edits share a thread.
   Without a suggested edit, the text must match. The highest severity wins
   and the comment lists the other affected lines. Independent implementations
-  in different files keep separate findings.
+  in different files keep separate findings. On a retry of the same head,
+  the poster reads the extra ranges from the App's original thread and
+  skips them too. On a new head, only GitHub's tracked anchor counts.
 - `incremental`: a single-line finding is skipped when an earlier single-line
   comment sits on the same line. A multi-line finding is skipped when its
   intersection over union with an earlier multi-line comment's range is

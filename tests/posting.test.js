@@ -197,3 +197,27 @@ test("groups identical prose and preserves separate fixes when no code suggestio
   expect(inline[0].body).toContain("L20-L21");
   expect(summary.body).toContain("2 findings.");
 });
+
+test("a partial retry remembers grouped ranges only for the same head and reviewer", async () => {
+  const fix = { ...finding("medium", 13), existing_code: "discard()", suggestion_code: "guard()" };
+  const range = { ...fix, start_line: 25, end_line: 28 };
+  const anchor = { ...fix, start_line: 20, severity: "high", content: "Navigation loses edits." };
+  const comments = [fix, anchor, range];
+  const first = await publish({ manifest: partial, exitCode: 1, comments });
+  expect(first.inline.map(c => c.line)).toEqual([20]);
+  const saved = { ...first.inline[0], user: { login: app + "[bot]" } };
+  const retry = await publish({ manifest: partial, exitCode: 1, comments, history: [saved], runId: 2 });
+  expect(retry.inline).toEqual([]);
+  expect(retry.summary.body).not.toContain("ocr-checkpoint:");
+  const remaining = await publish({
+    manifest: { ...complete, input: partial.input }, exitCode: 0,
+    comments: [range, finding("medium", 42)], history: [saved], runId: 3,
+  });
+  expect(remaining.inline.map(c => c.line)).toEqual([42]);
+  expect(remaining.summary.body).toContain("ocr-checkpoint:");
+  const changed = await publish({ manifest: complete, exitCode: 0, comments: [fix], history: [saved], runId: 4 });
+  expect(changed.inline.map(c => c.line)).toEqual([13]);
+  const other = await publish({ manifest: partial, exitCode: 1, comments: [fix],
+    history: [{ ...saved, user: { login: "github-actions[bot]" } }], runId: 5 });
+  expect(other.inline.map(c => c.line)).toEqual([13]);
+});

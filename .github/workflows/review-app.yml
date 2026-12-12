@@ -435,8 +435,8 @@ jobs:
               }
             }
             // The pinned poster routes by category before it reads history.
-            // Expose one hook after upstream overlap removal and before it
-            // builds the summary, so retries, pagination and checkpoints still
+            // Expand grouped ranges before overlap removal and select the
+            // remaining threads afterward, so retries, pagination and checkpoints still
             // see exactly the comments that will be sent. Only fixed source
             // strings enter this copy, never review text or repository data.
             let source = fs.readFileSync(`${temp}/post-review-comments.js`, 'utf8');
@@ -446,9 +446,11 @@ jobs:
               }
               source = source.replace(anchor, () => replacement);
             };
-            replaceOnce('  routeSeverityBelow = "",', '  selectInline, routeSeverityBelow = "",');
+            replaceOnce('  routeSeverityBelow = "",', '  expandHistory, selectInline, routeSeverityBelow = "",');
             replaceOnce('const route = routeComment(comment, policy);',
               'const route = String(comment.severity).trim().toLowerCase() === "critical" ? { routed: false } : routeComment(comment, policy);');
+            replaceOnce('const hist = existing.filter((c) => isBotComment(c, botLogin));',
+              'const hist = expandHistory(existing.filter((c) => isBotComment(c, botLogin)));');
             replaceOnce('  // ---- Summary anchor (before the review) ----',
               '  toSend = selectInline(toSend, commentsRouted, stats);');
             const poster = `${temp}/ocr-poster.cjs`;
@@ -456,6 +458,27 @@ jobs:
             const { runPostReviewComments, findExistingSummaryComment, SEVERITY_RANK } = require(poster);
             const limit = Number(process.env.OCR_INLINE_LIMIT);
             if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Invalid OCR_INLINE_LIMIT');
+
+            // GitHub tracks only the anchor through edits. The extra ranges
+            // are valid for exactly one commit. Expand them after pagination,
+            // keeping the poster's normal path, side and overlap checks.
+            function expandHistory(history) {
+              const expanded = [...history];
+              for (const prior of history) {
+                if (prior.user?.login !== login || !prior.line || prior.in_reply_to_id) continue;
+                const marker = /^<!-- ocr-\d+-\d+-[a-f0-9]+ -->\r?\n<!-- ocr-group:v1 ([a-f0-9]{40}) ([L0-9,-]+) -->/.exec(prior.body);
+                if (!marker || marker[1] !== process.env.HEAD_SHA) continue;
+                for (const range of marker[2].split(',')) {
+                  const match = /^L([1-9]\d*)(?:-L([1-9]\d*))?$/.exec(range);
+                  if (!match) continue;
+                  expanded.push({
+                    path: prior.path, side: prior.side,
+                    start_line: Number(match[1]), line: Number(match[2] ?? match[1]),
+                  });
+                }
+              }
+              return expanded;
+            }
 
             function selectInline(items, routed, stats) {
               // Severity first, then concrete bugs before test advice at a tie.
@@ -488,6 +511,10 @@ jobs:
                   reviewComment.body += note;
                 }
                 if (selected.length < limit || severity(comment) === 'critical') {
+                  if (also.length) {
+                    const marker = `<!-- ocr-group:v1 ${process.env.HEAD_SHA} ${also.join(',')} -->`;
+                    reviewComment.body = reviewComment.body.replace('\n', `\n${marker}\n`);
+                  }
                   selected.push(item);
                 } else {
                   // The summary formatter needs both ends even for a single line.
@@ -587,6 +614,7 @@ jobs:
 
             await runPostReviewComments({
               github: reviewer,
+              expandHistory,
               selectInline,
               context: reviewContext,
               core,
