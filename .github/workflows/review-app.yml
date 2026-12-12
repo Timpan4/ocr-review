@@ -42,6 +42,15 @@ env:
   OCR_POSTER_SHA256: 6503edb26d6d9369ecae01598881fd86e60167e79243a88cb71995aa558f7455
   # Concurrent reviews share a single ChatGPT plan. Limit bursts within each job.
   OCR_CONCURRENCY: '2'
+  OCR_REVIEW_FOCUS: >-
+    Prioritize concrete defects introduced by this change. Check callers, tests and intentional behavior.
+    Verify the trigger is reachable through a real caller and allowed inputs.
+    Explain the consequence and minimal fix. Keep functional and accessibility regressions,
+    including separate implementations that need independent fixes. Report failing tests,
+    false passes or flakiness with a specific failure path. Skip requests for extra coverage alone,
+    style preferences, optional refactors, speculative edge cases and unmeasured optimizations.
+    Avoid repeating the same fix. Return no findings when nothing actionable remains.
+  OCR_SESSION_ONLY_LOW: style,maintainability,documentation,performance,test
   # OCR sets prompt_cache_key per conversation, but the ChatGPT backend missed
   # the cache on most follow-up calls until each request also carried the
   # conversation key as a session_id header, as Codex sends. OCR expands
@@ -214,6 +223,7 @@ jobs:
               fs.mkdirSync(dir, { recursive: true });
               fs.writeFileSync(path.join(dir, 'rule.json'), `${JSON.stringify({ include: s.include }, null, 2)}\n`);
             }
+            core.setOutput('no_filter', String(s.noFilter));
             core.setOutput('model', s.model);
             core.setOutput('reasoning', s.reasoning);
             // Every setting changes what a review would say, so all of them feed
@@ -306,6 +316,8 @@ jobs:
                 process.env.SETTINGS,
                 process.env.OCR_VERSION,
                 process.env.OCR_EXTRA_HEADERS,
+                process.env.OCR_REVIEW_FOCUS,
+                process.env.OCR_SESSION_ONLY_LOW,
                 process.env.OCR_ROUTE_CATEGORIES,
                 process.env.OCR_ROUTE_SEVERITY_BELOW,
                 ruleDigest,
@@ -359,7 +371,7 @@ jobs:
           # whole pull request and a checkpoint, an ancestor of the head,
           # reviews only the commits after it.
           ocr review --from "${RANGE_FROM:-$BASE_SHA}" --to "$HEAD_SHA" --audience agent --format json \
-            --concurrency "$OCR_CONCURRENCY" "${extra[@]}" \
+            --background "$OCR_REVIEW_FOCUS" --concurrency "$OCR_CONCURRENCY" "${extra[@]}" \
             >"$RUNNER_TEMP/ocr-result.json" 2>"$RUNNER_TEMP/ocr-stderr.log"
           code=$?
           set -e
@@ -370,6 +382,7 @@ jobs:
         if: steps.pr.outputs.review == 'true'
         uses: actions/github-script@v9
         env:
+          OCR_NO_FILTER: ${{ steps.settings.outputs.no_filter }}
           OCR_PR_NUMBER: ${{ inputs.pr_number }}
           REPO_NAME: ${{ steps.target.outputs.name }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
@@ -386,18 +399,35 @@ jobs:
           script: |
             const fs = require('fs');
             const temp = process.env.RUNNER_TEMP;
+            // A covered head has no result file. The poster handles the no-op.
+            let resultPath = `${temp}/ocr-result.json`;
+            let report;
+            if (process.env.RANGE_REASON !== 'same_head_noop') {
+              try {
+                report = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
+              } catch (error) {
+                if (process.env.OCR_EXIT_CODE === '0') throw error;
+              }
+            }
             // Publish incomplete coverage, even when every file failed.
             // Never send raw stderr or a missing report to the PR.
-            if (process.env.OCR_EXIT_CODE !== '0') {
-              let state;
-              try {
-                state = JSON.parse(fs.readFileSync(`${temp}/ocr-result.json`, 'utf8')).manifest?.terminal_state;
-              } catch {
-                state = undefined;
-              }
-              if (state !== 'partial' && state !== 'failed') {
-                core.info(`Not posting: ocr review exited ${process.env.OCR_EXIT_CODE} with terminal_state ${state ?? 'unknown'}.`);
-                return;
+            const state = report?.manifest?.terminal_state;
+            if (process.env.OCR_EXIT_CODE !== '0' && state !== 'partial' && state !== 'failed') {
+              core.info(`Not posting: ocr review exited ${process.env.OCR_EXIT_CODE} with terminal_state ${state ?? 'unknown'}.`);
+              return;
+            }
+
+            // The session keeps the original findings. Only filter the copy
+            // sent to GitHub. Missing or unknown labels stay visible.
+            let hidden = 0;
+            if (process.env.OCR_NO_FILTER === 'false' && Array.isArray(report?.comments)) {
+              const quiet = new Set(process.env.OCR_SESSION_ONLY_LOW.split(','));
+              const visible = report.comments.filter(c => !(c?.severity === 'low' && quiet.has(c.category)));
+              hidden = report.comments.length - visible.length;
+              if (hidden) {
+                resultPath = `${temp}/ocr-github.json`;
+                fs.writeFileSync(resultPath, JSON.stringify({ ...report, comments: visible }));
+                core.info(`Kept ${hidden} low-priority suggestions in the OCR session.`);
               }
             }
             const { runPostReviewComments, findExistingSummaryComment } = require(`${temp}/post-review-comments.js`);
@@ -457,7 +487,12 @@ jobs:
             // between two writes.
             let dropped = 0;
             const withEarlier = (body) => {
-              if (!earlier.length || typeof body !== 'string' || !body.startsWith('<!-- ocr-summary -->')) return body;
+              if (typeof body !== 'string' || !body.startsWith('<!-- ocr-summary -->')) return body;
+              if (hidden) {
+                const note = `${SEP}ℹ️ ${hidden} low-priority suggestion${hidden === 1 ? '' : 's'} kept in the OCR session.`;
+                if (body.length + note.length <= 65536) body += note;
+              }
+              if (!earlier.length) return body;
               // GitHub rejects a comment body over 65536 characters. Keep the
               // newest findings, which come first.
               let kept = earlier;
@@ -485,7 +520,7 @@ jobs:
               core,
               fs,
               prNumber,
-              resultPath: `${temp}/ocr-result.json`,
+              resultPath,
               stderrPath: `${temp}/ocr-stderr.log`,
               reviewExitCode: Number(process.env.OCR_EXIT_CODE),
               // One summary comment, rewritten each run. It carries the checkpoint.
@@ -496,7 +531,7 @@ jobs:
               routeCategories: process.env.OCR_ROUTE_CATEGORIES,
               routeSeverityBelow: process.env.OCR_ROUTE_SEVERITY_BELOW,
               // The poster records a checkpoint only after a complete review
-              // with every finding posted, and otherwise keeps the old one.
+              // with every visible finding posted, and otherwise keeps the old one.
               checkpointEnabled: true,
               checkpointCarry: process.env.CHECKPOINT_CARRY,
               checkpointBaseRef: process.env.BASE_REF,

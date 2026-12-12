@@ -26,7 +26,7 @@ const finding = (severity, line, category = "bug") => ({
   ...item, category, severity, start_line: line, content: `Finding ${line}`,
 });
 
-export async function publish({ manifest, comments, previous, carry, exitCode, runId = 1 }) {
+export async function publish({ manifest, comments, previous, carry, exitCode, runId = 1, noFilter = false, noop = false }) {
   const temp = mkdtempSync(join(tmpdir(), "ocr-post-"));
   const inline = [];
   let summary = previous;
@@ -46,15 +46,16 @@ export async function publish({ manifest, comments, previous, carry, exitCode, r
     },
   }};
   const env = {
-    ...workflow.env, RUNNER_TEMP: temp, REPO_NAME: "example", OCR_PR_NUMBER: "1",
+    ...workflow.env, OCR_NO_FILTER: String(noFilter), RUNNER_TEMP: temp, REPO_NAME: "example", OCR_PR_NUMBER: "1",
     APP_SLUG: app, HEAD_SHA: manifest.input.resolved_head, BASE_REF: "main",
     MERGE_BASE: base, CHECKPOINT_FINGERPRINT: "1234567890abcdef",
     OCR_EXIT_CODE: String(exitCode), CHECKPOINT_CARRY: carry || "",
+    RANGE_REASON: noop ? "same_head_noop" : "",
     RANGE_MODE: previous ? "checkpoint" : "full", RANGE_FROM: previous ? head : "",
   };
   try {
     writeFileSync(join(temp, "post-review-comments.js"), Buffer.from(bytes));
-    writeFileSync(join(temp, "ocr-result.json"), JSON.stringify({ manifest, comments }));
+    if (!noop) writeFileSync(join(temp, "ocr-result.json"), JSON.stringify({ manifest, comments }));
     await post(github, { runId, eventName: "workflow_dispatch", payload: {} },
       { info() {}, setOutput() {}, warning: console.warn }, { env }, require);
     return { inline, summary };
@@ -109,4 +110,33 @@ test("a provider outage reports zero coverage without advancing the checkpoint",
   expect(summary.body).toContain("Not reviewed: 1 file (provider)");
   expect(summary.body).not.toContain("ocr-checkpoint:");
   expect(inline).toHaveLength(0);
+});
+
+test("keeps minor suggestions in the session and preserves defects and unknown categories", async () => {
+  const comments = ["style", "maintainability", "test", "documentation", "performance"]
+    .map((category, i) => finding("low", i + 1, category));
+  const { summary, inline } = await publish({ manifest: complete, exitCode: 0, comments: [
+    ...comments, finding("low", 6), finding("low", 7, "other"), finding("medium", 8, "test"),
+  ] });
+  expect(inline.map(c => c.line)).toEqual([8]);
+  for (const comment of comments) expect(summary.body).not.toContain(comment.content);
+  expect(summary.body).toContain("Finding 6");
+  expect(summary.body).toContain("Finding 7");
+  expect(summary.body).toContain("5 low-priority suggestions");
+  expect(summary.body).toContain("ocr-checkpoint:v1");
+  const same = await publish({ manifest: complete, previous: summary, exitCode: 0, noop: true });
+  expect(same.summary).toBe(summary);
+  expect(same.inline).toEqual([]);
+});
+
+test("a partial run with only suggestions still reports coverage and respects noFilter", async () => {
+  const input = { manifest: partial, exitCode: 1, comments: [finding("low", 1, "test")] };
+  const { summary } = await publish(input);
+  expect(summary.body).toContain("Partial review: 1 of 2 selected files covered");
+  expect(summary.body).toContain("1 low-priority suggestion");
+  expect(summary.body).not.toContain("Finding 1");
+  expect(summary.body).not.toContain("ocr-checkpoint:");
+  const unfiltered = await publish({ ...input, noFilter: true });
+  expect(unfiltered.summary.body).toContain("Finding 1");
+  expect(unfiltered.summary.body).not.toContain("low-priority suggestion");
 });

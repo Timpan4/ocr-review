@@ -40,6 +40,15 @@ A fork pull request never runs here: no workflow runs in the reviewed
 repository, the receiver drops fork pull requests, and the workflow checks the
 head repository again before checking out any code.
 
+## Review focus
+
+The workflow sends `OCR_REVIEW_FOCUS` to OCR as `--background` on every
+review. It asks for a realistic trigger, consequence and fix. Failing
+tests, false passes and accessibility regressions are in scope. Omit
+speculative edge cases, requests for more coverage alone, style preferences,
+optional refactors and unmeasured optimizations. File selection stays the
+same, including tests.
+
 ## Posting
 
 The workflow posts with OCR's own `post-review-comments.js`. The summary
@@ -60,8 +69,13 @@ provider errors, even when it publishes useful findings.
   rewritten code can repeat. Earlier comments count when they come from the
   App's login or from `github-actions[bot]`, so review comments from another
   Actions workflow on the same lines suppress findings too.
-- `routeSeverityBelow: 'low'`: the threshold is inclusive. Low-severity
-  findings go to the summary. Medium and higher findings remain eligible
+- `OCR_SESSION_ONLY_LOW` keeps low-severity test, style, maintainability,
+  documentation and performance suggestions in the saved OCR session.
+  When space permits, the summary reports how many were left out. Set
+  `noFilter` to `true` to publish them again. This also disables OCR's
+  fact-checking filter. The review focus still applies.
+- `routeSeverityBelow: 'low'`: the threshold is inclusive. Remaining
+  low-severity findings go to the summary. Medium and higher findings remain eligible
   for inline comments, including findings about tests.
 - `routeCategories: 'performance'`: performance findings go to the summary
   comment instead of inline threads. In a measured sample of 30 KubeCove pull
@@ -75,7 +89,7 @@ covered, using OCR's own cross-push checkpoints. On 2026-11-18, OCR ran 107
 reviews for 18 pull requests, and a push changed between 13% and 89% of a
 pull request's files, so most of each full review repeated earlier work.
 
-After a review with terminal state `complete` and every finding posted, the
+After a review with terminal state `complete` and every visible finding posted, the
 poster records the reviewed head as a checkpoint in a hidden marker in the
 summary comment. The next run reviews `<checkpoint>..<new head>`. It reviews
 the whole pull request instead when any of these hold:
@@ -86,7 +100,8 @@ the whole pull request instead when any of these hold:
 - The checkpoint is not an ancestor of the new head, after a rebase or a
   force-push.
 - The fingerprint changed: any `settings.json` value, `OCR_VERSION`,
-  `OCR_EXTRA_HEADERS`, `OCR_ROUTE_CATEGORIES`, `OCR_ROUTE_SEVERITY_BELOW` or the repository's
+  `OCR_EXTRA_HEADERS`, `OCR_REVIEW_FOCUS`, `OCR_SESSION_ONLY_LOW`,
+  `OCR_ROUTE_CATEGORIES`, `OCR_ROUTE_SEVERITY_BELOW` or the repository's
   `.opencodereview/rule.json`.
 - The range could not be resolved, for example because the comments could
   not be listed or git failed.
