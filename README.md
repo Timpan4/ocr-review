@@ -50,6 +50,36 @@ passes, or the event order that makes a test flaky. Skip speculative
 edge cases and requests for more coverage alone. File selection stays
 the same, including tests.
 
+## Verifying findings
+
+Before posting, a fresh `ocr scan` checks the files with candidate findings.
+It uses the configured model and ChatGPT sign-in. There is no second provider.
+The scan looks for evidence against each claim in callers, guards, alternate
+paths and tests. It also checks up to six commit subjects per file for
+intent. This is a model judgment, so it can still miss a bug or confirm a
+bad claim.
+
+- Only the original review can propose findings. The scan returns a private
+  KEEP or DROP decision per candidate. Each decision must match the candidate
+  ID, path and line range, and quote the corresponding checked-out code.
+  This checks the location. The model still has to interpret the code.
+- A rejected finding appears in neither the PR summary nor an inline
+  thread. The summary shows a count when space permits. The original
+  findings and the verification scan remain in separate OCR sessions.
+- Critical findings always stay eligible for posting. Low-priority
+  session-only suggestions bypass verification. Set `noFilter` to
+  `true` to bypass both filters and the verification scan.
+- Missing, conflicting or invalid decisions withhold the affected
+  noncritical findings. The summary warns about incomplete verification,
+  the job fails and the checkpoint stays put. The next run retries that range.
+  Paths that cannot be passed literally to the scan, such as filenames
+  containing commas, can trigger this warning.
+
+The scan runs only when there are candidates to check. It uses up to two
+concurrent tasks and has a four-minute process timeout. When a token
+budget is set, the scan gets only what remains after the original review.
+This extra work counts against the same ChatGPT plan.
+
 ## Posting
 
 The workflow posts with OCR's own `post-review-comments.js`. The summary
@@ -111,7 +141,8 @@ the whole pull request instead when any of these hold:
 - The checkpoint is not an ancestor of the new head, after a rebase or a
   force-push.
 - The fingerprint changed: any `settings.json` value, `OCR_VERSION`,
-  `OCR_EXTRA_HEADERS`, `OCR_REVIEW_FOCUS`, `OCR_INLINE_LIMIT`, `OCR_SESSION_ONLY_LOW`,
+  `OCR_EXTRA_HEADERS`, `OCR_REVIEW_FOCUS`, `OCR_VERIFY_FOCUS`,
+  `OCR_INLINE_LIMIT`, `OCR_SESSION_ONLY_LOW`,
   `OCR_ROUTE_CATEGORIES`, `OCR_ROUTE_SEVERITY_BELOW` or the repository's
   `.opencodereview/rule.json`.
 - The range could not be resolved, for example because the comments could
@@ -150,7 +181,7 @@ when tuning `OCR_CONCURRENCY`.
 | `model` | ChatGPT model for the `chatgpt` provider. | `gpt-6.3-astra` |
 | `effort` | `ocr review --effort` sets the number of review rounds per file group. Low, medium and high allow 1, 2 or 3 rounds. A round after the first runs only when the previous one found something. `""` uses OCR's default, `medium`. | `low` |
 | `reasoning` | The model's reasoning effort, sent as `reasoning.effort` through `providers.chatgpt.extra_body`. Choose `low`, `medium` or `high`. `""` leaves the choice to the model. | `low` |
-| `noFilter` | `--no-filter`: keep every comment, skip OCR's LLM post-filtering. | `false` |
+| `noFilter` | Skip OCR's built-in filter, verification and the low-priority filter. Thread limits still apply. | `false` |
 | `exclude` | `--exclude`: gitignore-style patterns to skip, merged with each repository's `rule.json` excludes. | `[]` |
 | `include` | Gitignore-style patterns to review even when OCR would skip them for their extension or a built-in path such as a nested `**/vendor/**`, for example `**/*.md`. Provider directories at the repository root, such as `vendor/`, `node_modules/` and `target/`, stay excluded. Written as `include` in `~/.opencodereview/rule.json` on the runner. Same pattern rules as `exclude`. `exclude` still wins over `include`. | `[]` |
 | `maxTokensBudget` | `--max-tokens-budget`: token budget per review, checked before each LLM round. It is a soft limit: a group already over it gets one final round, and groups in flight finish. `0` sets no budget. | `0` |
@@ -173,8 +204,8 @@ with neither list, such as `{}`, leaves the global layer in effect.
 
 ## Testing
 
-Run `bun test tests` to exercise the posting step against an in-memory pull
-request. The tests download the same poster as the workflow and check its
+Run `bun test tests` to exercise verification and posting against stubbed
+scan results and an in-memory pull request. The tests download the same poster as the workflow and check its
 SHA-256 before loading it. Set `OCR_TEST_POSTER` to a local copy to run
 offline. The same checksum applies.
 
