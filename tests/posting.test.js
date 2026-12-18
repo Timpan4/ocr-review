@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const workflow = Bun.YAML.parse(await Bun.file(new URL("../.github/workflows/review-app.yml", import.meta.url)).text());
-const { OCR_VERSION, OCR_POSTER_SHA256 } = workflow.env;
-const url = `https://raw.githubusercontent.com/alibaba/open-code-review/${OCR_VERSION}/scripts/github-actions/post-review-comments.js`;
+const { OCR_REPO = "alibaba/open-code-review", OCR_VERSION, OCR_POSTER_SHA256 } = workflow.env;
+const url = `https://raw.githubusercontent.com/${OCR_REPO}/${OCR_VERSION}/scripts/github-actions/post-review-comments.js`;
 const bytes = process.env.OCR_TEST_POSTER
   ? await Bun.file(process.env.OCR_TEST_POSTER).arrayBuffer()
   : await (await fetch(url)).arrayBuffer();

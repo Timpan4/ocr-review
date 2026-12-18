@@ -3,7 +3,11 @@
   "effort": "low",
   "reasoning": "low",
   "noFilter": false,
-  "exclude": [],
+  "exclude": [
+    "bun.nix",
+    "bun.lock",
+    "Cargo.lock"
+  ],
   "include": [],
   "maxTokensBudget": 0,
   "timeoutMinutes": 15

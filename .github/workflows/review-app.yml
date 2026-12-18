@@ -36,10 +36,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  OCR_VERSION: v1.14.12
-  OCR_SHA256: 233f436d90f22e5e38e01a5dc62f61516f34285a887de696253ebdff3475731f
+  OCR_REPO: Timpan4/open-code-review
+  OCR_VERSION: v1.14.15-cache.1
+  OCR_SHA256: e0d605dbe2e59e6ab25e85ac29a21117fe2dbd140cceb7404fb88e3deda39488
   # scripts/github-actions/post-review-comments.js at OCR_VERSION.
-  OCR_POSTER_SHA256: 6503edb26d6d9369ecae01598881fd86e60167e79243a88cb71995aa558f7455
+  OCR_POSTER_SHA256: 57ac6512296760d0d9f470e248c67d363b9c5bad5e04f036d062f11b158a07cb
   # Concurrent reviews share a single ChatGPT plan. Limit bursts within each job.
   OCR_CONCURRENCY: '2'
   OCR_INLINE_LIMIT: '5'
@@ -166,13 +167,13 @@ jobs:
           set -euo pipefail
           bin="$RUNNER_TEMP/ocr-bin"
           mkdir -p "$bin"
-          base="https://github.com/alibaba/open-code-review"
+          base="https://github.com/$OCR_REPO"
           curl --fail --location --proto '=https' --tlsv1.2 \
             "$base/releases/download/$OCR_VERSION/opencodereview-linux-amd64" --output "$bin/ocr"
           printf '%s  %s\n' "$OCR_SHA256" "$bin/ocr" | sha256sum --check >/dev/null
           chmod 0755 "$bin/ocr"
           curl --fail --location --proto '=https' --tlsv1.2 \
-            "https://raw.githubusercontent.com/alibaba/open-code-review/$OCR_VERSION/scripts/github-actions/post-review-comments.js" \
+            "https://raw.githubusercontent.com/$OCR_REPO/$OCR_VERSION/scripts/github-actions/post-review-comments.js" \
             --output "$RUNNER_TEMP/post-review-comments.js"
           printf '%s  %s\n' "$OCR_POSTER_SHA256" "$RUNNER_TEMP/post-review-comments.js" | sha256sum --check >/dev/null
           echo "$bin" >>"$GITHUB_PATH"
@@ -587,8 +588,8 @@ jobs:
             replaceOnce('  routeSeverityBelow = "",', '  expandHistory, selectInline, routeSeverityBelow = "",');
             replaceOnce('const route = routeComment(comment, policy);',
               'const route = String(comment.severity).trim().toLowerCase() === "critical" ? { routed: false } : routeComment(comment, policy);');
-            replaceOnce('const hist = existing.filter((c) => isBotComment(c, botLogin));',
-              'const hist = expandHistory(existing.filter((c) => isBotComment(c, botLogin)));');
+            replaceOnce('covered = existing.filter((c) => isBotComment(c, botLogin));',
+              'covered = expandHistory(existing.filter((c) => isBotComment(c, botLogin)));');
             replaceOnce('  // ---- Summary anchor (before the review) ----',
               '  toSend = selectInline(toSend, commentsRouted, stats);');
             const poster = `${temp}/ocr-poster.cjs`;
